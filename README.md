@@ -92,7 +92,7 @@ Apple ──POST signedPayload──▶ 本服务
 Python 3.9+（推荐 3.11/3.12），或者 Docker。
 
 ```bash
-git clone https://github.com/<you>/apple-purchase-notify.git
+git clone https://github.com/shenguanqing/apple-purchase-notify.git
 cd apple-purchase-notify
 ```
 
