@@ -105,6 +105,10 @@ FORWARD_SANDBOX = os.environ.get("FORWARD_SANDBOX", "true").lower() not in (
     "no",
 )
 
+# /health 是否返回详细配置（Bundle ID、App ID 等）。
+# 默认关闭：公网暴露时这些信息没必要让人看到，只回 {"status":"ok"}。
+DEBUG = os.environ.get("DEBUG", "false").lower() in ("1", "true", "yes")
+
 # 只推这几类到 Telegram，其他类型只记日志
 FORWARD_TYPES = {
     NotificationTypeV2.ONE_TIME_CHARGE,
@@ -326,6 +330,8 @@ async def send_telegram(text: str) -> None:
 
 @app.get("/health")
 async def health():
+    if not DEBUG:
+        return {"status": "ok"}
     return {
         "status": "ok",
         "apps": [{"label": a.label, "bundle_id": a.bundle_id, "app_id": a.app_id} for a in APPS],
