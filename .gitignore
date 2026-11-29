@@ -1,0 +1,10 @@
+.venv/
+logs/
+__pycache__/
+*.pyc
+.env
+data/
+failed_messages.jsonl
+.DS_Store
+SubscriptionKey_*.p8
+*.p8

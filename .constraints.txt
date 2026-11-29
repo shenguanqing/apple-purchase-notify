@@ -1,0 +1,5 @@
+# Intel Mac（macOS x86_64）没有 cryptography >= 46 的预编译 wheel，
+# pip 会现场拉 Rust 工具链从源码编译（10~20 分钟，还容易失败）。
+# 44.0.3 还有 universal2 包，pyOpenSSL 25.0.0 与之兼容（新版要求 cryptography>=49）。
+cryptography==44.0.3
+pyOpenSSL==25.0.0

@@ -1,0 +1,4 @@
+fastapi
+uvicorn[standard]
+app-store-server-library
+httpx

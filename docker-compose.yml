@@ -1,0 +1,22 @@
+services:
+  apple-notify:
+    build: .
+    env_file: .env
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    extra_hosts:
+      # 容器里 127.0.0.1 指的是容器自己，代理要指宿主机
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 推送失败的通知会落到这个文件，别丢在容器里
+      - ./data:/app/data
+    environment:
+      # 用 Docker 时改这里指向宿主机代理；不用代理就删掉两行
+      - TELEGRAM_PROXY=http://host.docker.internal:7897
+      - FAILED_LOG=/app/data/failed_messages.jsonl
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
