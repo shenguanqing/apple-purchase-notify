@@ -97,6 +97,14 @@ ONLINE_CHECKS = os.environ.get("ENABLE_ONLINE_CHECKS", "true").lower() not in (
 )
 TZ = ZoneInfo("Asia/Shanghai")
 
+# 沙盒购买是否也推送。默认推，但会打上「🧪 [沙盒]」标记；
+# 设成 false 就只在日志里记，不进 Telegram（主 chat 只剩真实收入）。
+FORWARD_SANDBOX = os.environ.get("FORWARD_SANDBOX", "true").lower() not in (
+    "0",
+    "false",
+    "no",
+)
+
 # 只推这几类到 Telegram，其他类型只记日志
 FORWARD_TYPES = {
     NotificationTypeV2.ONE_TIME_CHARGE,
@@ -187,10 +195,30 @@ def _is_offer_code(txn) -> bool:
     return txn.offerType is not None and int(txn.offerType) == int(OfferType.OFFER_CODE)
 
 
+def env_of(notification):
+    """通知所属环境：Production / Sandbox / Xcode / LocalTesting，读不到就是 None。"""
+    try:
+        return notification.data.environment if notification.data else None
+    except Exception:  # noqa: BLE001 - 老字段缺失也不该影响推送
+        return None
+
+
+def is_sandbox(notification) -> bool:
+    """只要不是 Production 就算非生产（沙盒 / Xcode / 本地测试）。"""
+    env = env_of(notification)
+    return env is not None and env != Environment.PRODUCTION
+
+
 def build_message(notification, cfg: AppConfig) -> str | None:
     ntype = notification.notificationType
     if ntype not in FORWARD_TYPES:
         return None
+
+    sandbox = is_sandbox(notification)
+    if sandbox and not FORWARD_SANDBOX:
+        log.info("沙盒通知不推送（FORWARD_SANDBOX=false）: %s %s", cfg.label, ntype)
+        return None
+    mark = "🧪 [沙盒] " if sandbox else ""
 
     txn = None
     if notification.data and notification.data.signedTransactionInfo:
@@ -200,7 +228,11 @@ def build_message(notification, cfg: AppConfig) -> str | None:
             log.warning("交易解码失败: %s", e)
 
     if ntype == NotificationTypeV2.TEST:
-        return f"✅ {cfg.label} 通知链路测试成功\nApple 测试通知已收到，验签通过。"
+        env_line = "\n环境：沙盒（不是真实购买）" if sandbox else ""
+        return (
+            f"{mark}✅ {cfg.label} 通知链路测试成功\n"
+            f"Apple 测试通知已收到，验签通过。{env_line}"
+        )
 
     lines: list[str] = []
     if ntype == NotificationTypeV2.ONE_TIME_CHARGE:
@@ -216,6 +248,11 @@ def build_message(notification, cfg: AppConfig) -> str | None:
         lines.append(f"🚫 {cfg.label} 购买访问被撤销")
     elif ntype == NotificationTypeV2.CONSUMPTION_REQUEST:
         lines.append(f"⚠️ {cfg.label} 用户申请退款（待处理）")
+
+    # 沙盒 / Xcode / 本地测试：标题加 🧪，正文紧跟一行说明，避免被当成真实收入
+    if sandbox and lines:
+        lines[0] = mark + lines[0]
+        lines.insert(1, "环境：沙盒（测试购买，不是真实收入）")
 
     if txn is not None:
         if txn.productId:
@@ -295,6 +332,7 @@ async def health():
         "telegram_configured": bool(TG_TOKEN and TG_CHAT_ID),
         "telegram_proxy": bool(TG_PROXY),
         "online_checks": ONLINE_CHECKS,
+        "forward_sandbox": FORWARD_SANDBOX,
     }
 
 

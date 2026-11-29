@@ -14,6 +14,19 @@ Apple 有购买 / 退款事件时，实时推到你的服务器，服务器验�
 | 退款 / 退款撤销 / 购买访问被撤销 | ✅ 实时推 |
 | DiffPeek 付费下载（$0.99 买断） | ❌ 苹果不对付费下载发通知，只能等日报表 |
 
+### 沙盒和真实购买怎么区分
+
+苹果在通知的 `data.environment` 里会带上环境，服务据此加标记：
+
+| 环境 | 消息长相 |
+|---|---|
+| `Production`（真实收入） | `🛒 SeamSlide 新购买` + 明细 |
+| `Sandbox` / `Xcode` / `LocalTesting` | `🧪 [沙盒] 🛒 SeamSlide 新购买` + `环境：沙盒（测试购买，不是真实收入）` + 明细 |
+
+测试通知同理：沙盒 URL 发来的会带 `🧪 [沙盒]`，生产 URL 发来的不带。
+
+不想在主 chat 看到沙盒消息，就在 `.env` 里设 `FORWARD_SANDBOX=false`，沙盒只记日志不推送。
+
 原理：App Store Server Notifications V2。Apple 在事件发生时向你填的地址 POST 一条带签名的通知，本服务用苹果官方库验签，确认是苹果发的，再通过 Telegram Bot 发给你。
 
 ## 现在的状态
