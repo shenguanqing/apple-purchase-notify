@@ -27,6 +27,8 @@ import asyncio
 import json
 import logging
 import os
+from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,17 +156,43 @@ def _verifiers_for(app: AppConfig):
 
 VERIFIERS_BY_BUNDLE = {app.bundle_id: _verifiers_for(app) for app in APPS}
 
-app = FastAPI(title="apple-purchase-notify")
+STARTED_AT = datetime.now(TZ)
+forward_sandbox = FORWARD_SANDBOX
+RECENT_EVENTS: deque[dict[str, str]] = deque(maxlen=20)
+_tg_poll_task: asyncio.Task | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _tg_poll_task
+    if TG_TOKEN and TG_CHAT_ID:
+        _tg_poll_task = asyncio.create_task(telegram_poll_loop())
+    try:
+        yield
+    finally:
+        if _tg_poll_task is not None:
+            _tg_poll_task.cancel()
+            try:
+                await _tg_poll_task
+            except asyncio.CancelledError:
+                pass
+            _tg_poll_task = None
+
+
+app = FastAPI(title="apple-purchase-notify", lifespan=lifespan)
 
 
 def verify_notification(signed_payload: str):
-    """逐个 App、Production 先 Sandbox 后验签，返回 (通知, 所属 App)。"""
+    """逐个 App、Production 先 Sandbox 后验签，返回 (通知, 所属 App, 验签环境)。"""
     last_error: Exception | None = None
     for cfg in APPS:
         verifiers = VERIFIERS_BY_BUNDLE[cfg.bundle_id]
-        for env, verifier in verifiers.items():
+        for env in (Environment.PRODUCTION, Environment.SANDBOX):
+            verifier = verifiers.get(env)
+            if verifier is None:
+                continue
             try:
-                return verifier.verify_and_decode_notification(signed_payload), cfg
+                return verifier.verify_and_decode_notification(signed_payload), cfg, env
             except VerificationException as e:
                 last_error = e
     raise last_error  # type: ignore[misc]
@@ -199,27 +227,29 @@ def _is_offer_code(txn) -> bool:
     return txn.offerType is not None and int(txn.offerType) == int(OfferType.OFFER_CODE)
 
 
-def env_of(notification):
-    """通知所属环境：Production / Sandbox / Xcode / LocalTesting，读不到就是 None。"""
+def env_of(notification, verified_env=None):
+    """通知所属环境：优先读 payload 的 environment，缺失时兜底用验签命中的环境。"""
     try:
-        return notification.data.environment if notification.data else None
+        if notification.data and notification.data.environment is not None:
+            return notification.data.environment
     except Exception:  # noqa: BLE001 - 老字段缺失也不该影响推送
-        return None
+        pass
+    return verified_env
 
 
-def is_sandbox(notification) -> bool:
+def is_sandbox(notification, verified_env=None) -> bool:
     """只要不是 Production 就算非生产（沙盒 / Xcode / 本地测试）。"""
-    env = env_of(notification)
+    env = env_of(notification, verified_env)
     return env is not None and env != Environment.PRODUCTION
 
 
-def build_message(notification, cfg: AppConfig) -> str | None:
+def build_message(notification, cfg: AppConfig, verified_env=None) -> str | None:
     ntype = notification.notificationType
     if ntype not in FORWARD_TYPES:
         return None
 
-    sandbox = is_sandbox(notification)
-    if sandbox and not FORWARD_SANDBOX:
+    sandbox = is_sandbox(notification, verified_env)
+    if sandbox and not forward_sandbox:
         log.info("沙盒通知不推送（FORWARD_SANDBOX=false）: %s %s", cfg.label, ntype)
         return None
     mark = "🧪 [沙盒] " if sandbox else ""
@@ -232,10 +262,10 @@ def build_message(notification, cfg: AppConfig) -> str | None:
             log.warning("交易解码失败: %s", e)
 
     if ntype == NotificationTypeV2.TEST:
-        env_line = "\n环境：沙盒（不是真实购买）" if sandbox else ""
+        env_line = "环境：沙盒（不是真实购买）" if sandbox else "环境：正式"
         return (
             f"{mark}✅ {cfg.label} 通知链路测试成功\n"
-            f"Apple 测试通知已收到，验签通过。{env_line}"
+            f"Apple 测试通知已收到，验签通过。\n{env_line}"
         )
 
     lines: list[str] = []
@@ -253,10 +283,12 @@ def build_message(notification, cfg: AppConfig) -> str | None:
     elif ntype == NotificationTypeV2.CONSUMPTION_REQUEST:
         lines.append(f"⚠️ {cfg.label} 用户申请退款（待处理）")
 
-    # 沙盒 / Xcode / 本地测试：标题加 🧪，正文紧跟一行说明，避免被当成真实收入
+    # 明确标注正式或沙盒环境，避免测试购买被当成真实收入
     if sandbox and lines:
         lines[0] = mark + lines[0]
         lines.insert(1, "环境：沙盒（测试购买，不是真实收入）")
+    elif lines:
+        lines.insert(1, "环境：正式")
 
     if txn is not None:
         if txn.productId:
@@ -296,10 +328,11 @@ def save_failed(text: str, reason: str) -> None:
         log.error("写失败队列出错: %s", e)
 
 
-async def send_telegram(text: str) -> None:
+async def _post_telegram(text: str) -> tuple[bool, str]:
+    """发送 Telegram 消息（带 3 次重试），返回 (是否成功, 失败原因)。"""
     if not TG_TOKEN or not TG_CHAT_ID:
         log.warning("未配置 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，跳过推送")
-        return
+        return False, "missing token or chat_id"
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     # 国内直连不通，必须走代理；显式传，避免依赖系统代理设置
     proxy = TG_PROXY or None
@@ -315,7 +348,7 @@ async def send_telegram(text: str) -> None:
                 r = await client.post(url, json=payload)
             if r.status_code == 200:
                 log.info("Telegram 推送成功")
-                return
+                return True, ""
             last_error = f"HTTP {r.status_code}: {r.text[:300]}"
             # 4xx 是配置问题（token/chat id 错），重试没意义
             if 400 <= r.status_code < 500 and r.status_code != 429:
@@ -324,8 +357,245 @@ async def send_telegram(text: str) -> None:
             last_error = f"{type(e).__name__}: {e}"
         if attempt < 3:
             await asyncio.sleep(attempt * 2)
-    log.error("Telegram 推送失败: %s", last_error)
-    save_failed(text, last_error)
+    return False, last_error
+
+
+async def send_telegram(text: str) -> None:
+    ok, err = await _post_telegram(text)
+    if not ok and err != "missing token or chat_id":
+        log.error("Telegram 推送失败: %s", err)
+        save_failed(text, err)
+
+
+def _fmt_uptime() -> str:
+    secs = max(0, int((datetime.now(TZ) - STARTED_AT).total_seconds()))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, _ = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    parts.append(f"{mins}m")
+    return " ".join(parts)
+
+
+def _read_failed_items() -> list[dict]:
+    if not FAILED_LOG.exists():
+        return []
+    items: list[dict] = []
+    for line in FAILED_LOG.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            items.append(json.loads(line))
+        except json.JSONDecodeError:
+            items.append({"at": "?", "reason": "invalid json", "text": line})
+    return items
+
+
+def _write_failed_items(items: list[dict]) -> None:
+    if not items:
+        FAILED_LOG.unlink(missing_ok=True)
+        return
+    FAILED_LOG.parent.mkdir(parents=True, exist_ok=True)
+    FAILED_LOG.write_text(
+        "\n".join(json.dumps(it, ensure_ascii=False) for it in items) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _cmd_help() -> str:
+    return (
+        "🤖 可用指令：\n"
+        "/apps - 查看已绑定的 App 列表\n"
+        "/status - 查看服务运行状态\n"
+        "/recent - 查看最近收到的通知\n"
+        "/failed - 查看推送失败队列\n"
+        "/retry - 补发失败队列中的消息\n"
+        "/sandbox [on|off] - 查看或切换沙盒推送\n"
+        "/help - 显示此帮助"
+    )
+
+
+def _cmd_apps() -> str:
+    lines = [f"📱 已绑定 {len(APPS)} 个 App："]
+    for i, cfg in enumerate(APPS, 1):
+        vers = VERIFIERS_BY_BUNDLE.get(cfg.bundle_id, {})
+        prod_ok = "✅" if Environment.PRODUCTION in vers else "⚠️ 缺 App ID"
+        sbx_ok = "✅" if Environment.SANDBOX in vers else "❌"
+        aid = str(cfg.app_id) if cfg.app_id is not None else "未配置"
+        lines.append(
+            f"\n{i}. {cfg.label}\n"
+            f"   Bundle ID: {cfg.bundle_id}\n"
+            f"   App ID: {aid}\n"
+            f"   验签器: 正式 {prod_ok} | 沙盒 {sbx_ok}"
+        )
+    return "\n".join(lines)
+
+
+def _cmd_status() -> str:
+    failed_cnt = len(_read_failed_items())
+    last_line = "暂无"
+    if RECENT_EVENTS:
+        ev = RECENT_EVENTS[-1]
+        last_line = f"{ev['at']} | {ev['app']} | {ev['env']} | {ev['type']}"
+    return (
+        "📊 服务状态\n"
+        f"运行时长：{_fmt_uptime()}\n"
+        f"绑定 App：{len(APPS)} 个\n"
+        f"沙盒推送：{'开启' if forward_sandbox else '关闭'}\n"
+        f"在线证书检查：{'开启' if ONLINE_CHECKS else '关闭'}\n"
+        f"Telegram 代理：{TG_PROXY or '直连'}\n"
+        f"失败队列：{failed_cnt} 条\n"
+        f"最近通知：{last_line}"
+    )
+
+
+def _cmd_recent() -> str:
+    if not RECENT_EVENTS:
+        return "📭 服务本次启动后暂未收到 Apple 通知。"
+    lines = [f"🕒 最近 {min(10, len(RECENT_EVENTS))} 条通知："]
+    for ev in list(RECENT_EVENTS)[-10:][::-1]:
+        lines.append(f"• {ev['at']} | {ev['app']} | {ev['env']} | {ev['type']}")
+    return "\n".join(lines)
+
+
+def _cmd_failed() -> str:
+    items = _read_failed_items()
+    if not items:
+        return "✅ 失败队列为空，没有待补发消息。"
+    lines = [f"⚠️ 失败队列共 {len(items)} 条（发送 /retry 可补发）："]
+    for it in items[-5:]:
+        first_line = str(it.get("text", "")).splitlines()[0] if it.get("text") else ""
+        lines.append(f"• {it.get('at', '?')} | {first_line}\n  原因: {it.get('reason', '?')}")
+    return "\n".join(lines)
+
+
+async def _handle_bot_command(text: str) -> None:
+    global forward_sandbox
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].split("@", 1)[0].lower()
+    arg = parts[1].lower() if len(parts) > 1 else ""
+
+    if cmd in ("/start", "/help"):
+        reply = _cmd_help()
+    elif cmd == "/apps":
+        reply = _cmd_apps()
+    elif cmd == "/status":
+        reply = _cmd_status()
+    elif cmd == "/recent":
+        reply = _cmd_recent()
+    elif cmd == "/failed":
+        reply = _cmd_failed()
+    elif cmd == "/retry":
+        items = _read_failed_items()
+        if not items:
+            reply = "✅ 失败队列为空，无需补发。"
+        else:
+            still_failed: list[dict] = []
+            ok_cnt = 0
+            for it in items:
+                msg_text = str(it.get("text", ""))
+                ok, err = await _post_telegram(msg_text)
+                if ok:
+                    ok_cnt += 1
+                else:
+                    it["reason"] = err
+                    still_failed.append(it)
+            _write_failed_items(still_failed)
+            reply = f"🔁 补发完成：成功 {ok_cnt} 条，剩余失败 {len(still_failed)} 条。"
+    elif cmd == "/sandbox":
+        if arg == "on":
+            forward_sandbox = True
+            reply = "🧪 沙盒通知推送已开启。"
+        elif arg == "off":
+            forward_sandbox = False
+            reply = "🧪 沙盒通知推送已关闭（仍会记入日志和 /recent）。"
+        else:
+            state = "开启" if forward_sandbox else "关闭"
+            reply = f"🧪 当前沙盒通知推送：{state}\n用法：/sandbox on 或 /sandbox off"
+    else:
+        return
+
+    await _post_telegram(reply)
+
+
+async def _register_bot_commands(client: httpx.AsyncClient) -> None:
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/setMyCommands"
+    commands = [
+        {"command": "apps", "description": "查看已绑定的 App 列表"},
+        {"command": "status", "description": "查看服务运行状态"},
+        {"command": "recent", "description": "查看最近收到的通知"},
+        {"command": "failed", "description": "查看推送失败队列"},
+        {"command": "retry", "description": "补发失败队列中的消息"},
+        {"command": "sandbox", "description": "查看或切换沙盒推送 (on/off)"},
+        {"command": "help", "description": "显示指令帮助"},
+    ]
+    try:
+        r = await client.post(url, json={"commands": commands})
+        if r.status_code == 200:
+            log.info("Telegram Bot 指令菜单已注册")
+    except Exception as e:  # noqa: BLE001 - 注册菜单失败不影响轮询
+        log.warning("注册 Telegram Bot 指令菜单失败: %s", e)
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        log.error("指令处理异常: %s: %s", type(exc).__name__, exc)
+
+
+async def telegram_poll_loop() -> None:
+    """后台长轮询 Telegram getUpdates，仅响应 TELEGRAM_CHAT_ID 发来的指令。"""
+    proxy = TG_PROXY or None
+    base_url = f"https://api.telegram.org/bot{TG_TOKEN}"
+    offset: int | None = None
+    commands_registered = False
+    log.info("Telegram Bot 指令轮询已启动")
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        proxy=proxy,
+    ) as client:
+        while True:
+            try:
+                if not commands_registered:
+                    await _register_bot_commands(client)
+                    commands_registered = True
+                params: dict = {
+                    "timeout": 20,
+                    "allowed_updates": json.dumps(["message"]),
+                }
+                if offset is not None:
+                    params["offset"] = offset
+                r = await client.get(f"{base_url}/getUpdates", params=params)
+                if r.status_code != 200:
+                    log.warning("Telegram getUpdates HTTP %s: %s", r.status_code, r.text[:200])
+                    await asyncio.sleep(2)
+                    continue
+                data = r.json()
+                for upd in data.get("result", []):
+                    offset = upd["update_id"] + 1
+                    msg = upd.get("message") or {}
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    if chat_id != str(TG_CHAT_ID).strip():
+                        continue
+                    text = msg.get("text") or ""
+                    if text.startswith("/"):
+                        task = asyncio.create_task(_handle_bot_command(text))
+                        task.add_done_callback(_log_task_error)
+            except asyncio.CancelledError:
+                log.info("Telegram Bot 指令轮询已停止")
+                raise
+            except Exception as e:  # noqa: BLE001 - 网络抖动自动重试
+                log.warning("Telegram 轮询异常: %s: %s", type(e).__name__, e)
+                await asyncio.sleep(1)
 
 
 @app.get("/health")
@@ -338,7 +608,7 @@ async def health():
         "telegram_configured": bool(TG_TOKEN and TG_CHAT_ID),
         "telegram_proxy": bool(TG_PROXY),
         "online_checks": ONLINE_CHECKS,
-        "forward_sandbox": FORWARD_SANDBOX,
+        "forward_sandbox": forward_sandbox,
     }
 
 
@@ -359,14 +629,24 @@ async def apple_notifications(request: Request, background_tasks: BackgroundTask
         return JSONResponse({"error": "missing signedPayload"}, status_code=400)
 
     try:
-        notification, cfg = verify_notification(signed_payload)
+        notification, cfg, verified_env = verify_notification(signed_payload)
     except Exception as e:  # noqa: BLE001 - 验签失败直接 400，Apple 重试也没用
         log.warning("通知验签失败: %s", e)
         return JSONResponse({"error": "verification failed"}, status_code=400)
 
     ntype = notification.notificationType
-    log.info("收到通知: %s %s", cfg.label, ntype)
-    message = build_message(notification, cfg)
+    resolved_env = env_of(notification, verified_env)
+    env_label = "沙盒" if is_sandbox(notification, verified_env) else "正式"
+    RECENT_EVENTS.append(
+        {
+            "at": datetime.now(TZ).strftime("%m-%d %H:%M:%S"),
+            "app": cfg.label,
+            "env": env_label,
+            "type": str(ntype).removeprefix("NotificationTypeV2."),
+        }
+    )
+    log.info("收到通知: %s %s %s", cfg.label, ntype, resolved_env)
+    message = build_message(notification, cfg, verified_env)
     if message:
         background_tasks.add_task(send_telegram, message)
     return {"status": "ok"}
